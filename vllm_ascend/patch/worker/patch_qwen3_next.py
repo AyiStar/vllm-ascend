@@ -36,8 +36,6 @@ from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_s
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
 from vllm_ascend.utils import enable_sp
 
-from vllm.logger import logger
-
 class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
     def forward(
         self,
@@ -236,7 +234,7 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
         oproj_out: torch.Tensor,
-        super_chunk_size: int = 1024,
+        super_chunk_size: int = 4096,
     ):
         if super_chunk_size <= 0:
             raise ValueError(f"super_chunk_size must be > 0, got {super_chunk_size}")
@@ -264,9 +262,6 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
         ssm_state = self_kv_cache[1]
         num_actual_tokens = attn_metadata.num_actual_tokens
         num_tokens = core_attn_out.size(0)
-        
-        if self.layer_idx == 1:
-            logger.info(f"!!!!!!!!!!!!!! _prefill_forward_core_superchunk: layer {self.layer_idx} processing {num_tokens} tokens")
 
         if not enable_sp():
             mixed_qkv = mixed_qkv[:num_actual_tokens]
@@ -274,8 +269,13 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
             a = a[:num_actual_tokens]
 
         # Flattened prefill inputs across all sequences:
-        # mixed_qkv [num_tokens, qkv_dim], z [num_tokens, num_v_heads, head_v_dim],
-        # b/a [num_tokens, num_v_heads].
+        # mixed_qkv [num_actual_tokens, qkv_dim], z [num_tokens, num_v_heads, head_v_dim],
+        # b/a [num_actual_tokens, num_v_heads].
+        mixed_qkv_actual = mixed_qkv[:num_actual_tokens]
+        b_actual = b[:num_actual_tokens]
+        a_actual = a[:num_actual_tokens]
+        z_actual = z[:num_actual_tokens]
+
         seq_starts = non_spec_query_start_loc[:-1]
         seq_lens = non_spec_query_start_loc[1:] - non_spec_query_start_loc[:-1]
         max_seq_len = int(seq_lens.max().item())
@@ -293,6 +293,28 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
 
         maybe_save_kv_layer_to_connector("", [])
 
+        mixed_qkv_actual = torch.ops._C_ascend.causal_conv1d_fn(
+            mixed_qkv_actual,
+            conv_weights_T,
+            self.conv1d.bias,
+            activation=self.activation,
+            conv_state=self_kv_cache[0],
+            has_initial_state=has_initial_state,
+            non_spec_state_indices_tensor=non_spec_state_indices_tensor,
+            non_spec_query_start_loc=non_spec_query_start_loc,
+            pad_slot_id=PAD_SLOT_ID,
+        )
+
+        # Full-token recurrent inputs after one-time preprocessing:
+        # q/k [1, num_actual_tokens, num_k_heads, head_k_dim],
+        # v [1, num_actual_tokens, num_v_heads, head_v_dim],
+        # g/beta [1, num_actual_tokens, num_v_heads].
+        query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(
+            mixed_qkv_actual
+        )
+        g, beta = fused_gdn_gating_patch(self.A_log, a_actual, b_actual, self.dt_bias)
+
+        chunk_descriptors = []
         for chunk_base in range(0, max_seq_len, super_chunk_size):
             chunk_lens = torch.clamp(seq_lens - chunk_base, min=0, max=super_chunk_size)
             active_mask = chunk_lens > 0
@@ -301,13 +323,10 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
 
             active_chunk_lens = chunk_lens[active_mask]
             chunk_state_indices = non_spec_state_indices_tensor[active_mask]
-            if chunk_base == 0:
-                chunk_has_initial_state = has_initial_state[active_mask]
-            else:
-                chunk_has_initial_state = torch.ones_like(has_initial_state[active_mask])
 
-            # Local sequence metadata for one super-chunk:
-            # chunk_cu_seqlens [num_active_seqs + 1], chunk_state_indices [num_active_seqs].
+            # Local sequence view for one super-chunk:
+            # chunk_cu_seqlens [num_active_seqs + 1], chunk_state_indices [num_active_seqs],
+            # chunk_token_indices [chunk_num_tokens] in flattened token order.
             chunk_cu_seqlens = torch.zeros(
                 active_chunk_lens.numel() + 1,
                 dtype=non_spec_query_start_loc.dtype,
@@ -330,48 +349,43 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
                     )
                 )
             chunk_token_indices = torch.cat(chunk_token_indices_list, dim=0).to(torch.long)
-
-            # Gather one super-chunk per active sequence:
-            # mixed_qkv_chunk [chunk_num_tokens, qkv_dim],
-            # z_chunk [chunk_num_tokens, num_v_heads, head_v_dim],
-            # b_chunk/a_chunk [chunk_num_tokens, num_v_heads].
-            mixed_qkv_chunk = mixed_qkv.index_select(0, chunk_token_indices)
-            z_chunk = z.index_select(0, chunk_token_indices)
-            b_chunk = b.index_select(0, chunk_token_indices)
-            a_chunk = a.index_select(0, chunk_token_indices)
-
-            mixed_qkv_chunk = torch.ops._C_ascend.causal_conv1d_fn(
-                mixed_qkv_chunk,
-                conv_weights_T,
-                self.conv1d.bias,
-                activation=self.activation,
-                conv_state=self_kv_cache[0],
-                has_initial_state=chunk_has_initial_state,
-                non_spec_state_indices_tensor=chunk_state_indices,
-                non_spec_query_start_loc=chunk_cu_seqlens,
-                pad_slot_id=PAD_SLOT_ID,
+            chunk_descriptors.append(
+                (
+                    chunk_base,
+                    active_mask,
+                    chunk_state_indices,
+                    chunk_cu_seqlens,
+                    chunk_token_indices,
+                )
             )
 
-            # Rearranged attention inputs:
+        for chunk_base, active_mask, chunk_state_indices, chunk_cu_seqlens, chunk_token_indices in chunk_descriptors:
+            # Gather one recurrent super-chunk from the full-token tensors:
             # q/k [1, chunk_num_tokens, num_k_heads, head_k_dim],
-            # v [1, chunk_num_tokens, num_v_heads, head_v_dim].
-            query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(
-                mixed_qkv_chunk
-            )
-            g, beta = fused_gdn_gating_patch(self.A_log, a_chunk, b_chunk, self.dt_bias)
+            # v [1, chunk_num_tokens, num_v_heads, head_v_dim],
+            # g/beta [1, chunk_num_tokens, num_v_heads],
+            # z_chunk [chunk_num_tokens, num_v_heads, head_v_dim].
+            query_chunk = query_non_spec.index_select(1, chunk_token_indices)
+            key_chunk = key_non_spec.index_select(1, chunk_token_indices)
+            value_chunk = value_non_spec.index_select(1, chunk_token_indices)
+            g_chunk = g.index_select(1, chunk_token_indices)
+            beta_chunk = beta.index_select(1, chunk_token_indices)
+            z_chunk = z_actual.index_select(0, chunk_token_indices)
 
             # Cache layout change:
             # ssm_state[...] [num_active_seqs, num_v_heads, head_v_dim, head_k_dim]
-            # -> initial_state [num_active_seqs, num_v_heads, head_k_dim, head_v_dim].
+            # -> initial_state [num_active_seqs, num_v_heads, head_k_dim, head_v_dim]
+            # -> last_recurrent_state with the same kernel layout.
             initial_state = ssm_state[chunk_state_indices].transpose(-1, -2).contiguous()
             if chunk_base == 0:
+                chunk_has_initial_state = has_initial_state[active_mask]
                 initial_state[~chunk_has_initial_state, ...] = 0
             core_attn_out_chunk, last_recurrent_state = chunk_gated_delta_rule(
-                q=query_non_spec,
-                k=key_non_spec,
-                v=value_non_spec,
-                g=g,
-                beta=beta,
+                q=query_chunk,
+                k=key_chunk,
+                v=value_chunk,
+                g=g_chunk,
+                beta=beta_chunk,
                 initial_state=initial_state,
                 output_final_state=True,
                 cu_seqlens=chunk_cu_seqlens,
@@ -387,8 +401,7 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
             core_attn_out_chunk = core_attn_out_chunk.squeeze(0)
             core_attn_out.index_copy_(0, chunk_token_indices, core_attn_out_chunk)
 
-            # Output projection is per token, so the chunk-local path is equivalent to
-            # the full-tensor path:
+            # Output projection stays chunk-local:
             # [chunk_num_tokens, num_v_heads, head_v_dim] -> [-1, head_v_dim]
             # -> [chunk_num_tokens, hidden_parallel].
             core_attn_out_chunk_2d = core_attn_out_chunk.reshape(
