@@ -19,6 +19,7 @@
 import torch
 import torch_npu
 from einops import rearrange
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fla.ops import chunk_gated_delta_rule
 from vllm.model_executor.layers.fla.ops.l2norm import l2norm_fwd
@@ -34,6 +35,7 @@ from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_s
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
 from vllm_ascend.utils import enable_sp
 
+from vllm.logger import logger
 
 class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
     def forward(
@@ -94,7 +96,123 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
-        output[:num_tokens], _ = self.out_proj(core_attn_out)
+
+        """ TODO
+        需要将self.out_proj(core_attn_out)操作展开
+
+        self.out_proj的定义如下：
+        self.out_proj = AscendRowParallelLinear(
+            self.value_dim,
+            self.hidden_size,
+            bias=False,
+            input_is_parallel=True,
+            quant_config=quant_config,
+            prefix=f"{prefix}.out_proj",
+        )
+        AscendRowParallelLinear的定义在vllm-ascend/vllm_ascend/ops/linear.py，其继承自vllm的RowParallelLinear；
+        RowParallelLinear的定义在vllm/vllm/model_executor/layers/linear.py
+
+        """
+        # logger.info("!!!!!!!!!!!!!!!!!!!! bhy !!!!!!!!!!!!!!!!!!!!!")
+        out_proj_bias = None if (self.out_proj.tp_rank > 0 or self.out_proj.skip_bias_add) else self.out_proj.bias
+        assert self.out_proj.quant_method is not None
+        output_parallel = self.out_proj.quant_method.apply(self.out_proj, core_attn_out, out_proj_bias)
+        if self.out_proj.reduce_results and self.out_proj.tp_size > 1:
+            output_parallel = tensor_model_parallel_all_reduce(output_parallel)
+        output[:num_tokens] = output_parallel
+    
+    def _prefill_forward_core(
+        self,
+        mixed_qkv: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        core_attn_out: torch.Tensor,
+        oproj_out: torch.Tensor,
+    ):
+        forward_context = get_forward_context()
+        attn_metadata: AttentionMetadata = forward_context.attn_metadata
+        if attn_metadata is None:
+            # V1 profile run
+            return
+
+        assert isinstance(attn_metadata, dict)
+        attn_metadata = attn_metadata[self.prefix]
+        assert isinstance(attn_metadata, GDNAttentionMetadata)
+        assert attn_metadata.num_prefills > 0 and attn_metadata.num_decodes == 0
+        assert attn_metadata.spec_sequence_masks is None
+
+        has_initial_state = attn_metadata.has_initial_state
+        non_spec_query_start_loc = attn_metadata.non_spec_query_start_loc
+        non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor
+        self_kv_cache = self.kv_cache[forward_context.virtual_engine]
+        ssm_state = self_kv_cache[1]
+        num_actual_tokens = attn_metadata.num_actual_tokens
+
+        if not enable_sp():
+            mixed_qkv = mixed_qkv[:num_actual_tokens]
+            b = b[:num_actual_tokens]
+            a = a[:num_actual_tokens]
+
+        # ============================================================
+        # Linear Attention
+        # ============================================================
+        conv_weights = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))
+        conv_weights_T = conv_weights.transpose(0, 1)
+        mixed_qkv = torch.ops._C_ascend.causal_conv1d_fn(
+            mixed_qkv,
+            conv_weights_T,
+            self.conv1d.bias,
+            activation=self.activation,
+            conv_state=self_kv_cache[0],
+            has_initial_state=has_initial_state,
+            non_spec_state_indices_tensor=non_spec_state_indices_tensor,
+            non_spec_query_start_loc=non_spec_query_start_loc,
+            pad_slot_id=PAD_SLOT_ID,
+        )
+
+        query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv)
+        g, beta = fused_gdn_gating_patch(self.A_log, a, b, self.dt_bias)
+        initial_state = ssm_state[non_spec_state_indices_tensor].transpose(-1, -2).contiguous()
+        initial_state[~has_initial_state, ...] = 0
+        core_attn_out_non_spec, last_recurrent_state = chunk_gated_delta_rule(
+            q=query_non_spec,
+            k=key_non_spec,
+            v=value_non_spec,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            output_final_state=True,
+            cu_seqlens=non_spec_query_start_loc,
+            head_first=False,
+            use_qk_l2norm_in_kernel=True,
+        )
+        ssm_state[non_spec_state_indices_tensor] = (
+            last_recurrent_state.transpose(-1, -2).contiguous().to(ssm_state.dtype)
+        )
+
+        if not enable_sp():
+            core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+        else:
+            core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)[:num_actual_tokens]
+        
+        # ============================================================
+        # Output Projection
+        # ============================================================
+        maybe_save_kv_layer_to_connector("", [])
+        z_shape_og = z.shape
+        # Reshape input data into 2D tensor
+        core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
+        z = z.reshape(-1, z.shape[-1])
+        core_attn_out = self.norm(core_attn_out, z)
+        core_attn_out = core_attn_out.reshape(z_shape_og)
+        core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
+
+        out_proj_bias = None if (self.out_proj.tp_rank > 0 or self.out_proj.skip_bias_add) else self.out_proj.bias
+        assert self.out_proj.quant_method is not None
+        output_parallel = self.out_proj.quant_method.apply(self.out_proj, core_attn_out, out_proj_bias)
+        if self.out_proj.reduce_results and self.out_proj.tp_size > 1:
+            output_parallel = tensor_model_parall
+        oproj_output[:num_tokens] = output_parallel
 
     def _forward_core(
         self,
