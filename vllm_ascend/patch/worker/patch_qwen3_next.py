@@ -228,6 +228,204 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
             output_parallel = tensor_model_parallel_all_reduce(output_parallel)
         oproj_out[:num_tokens] = output_parallel
 
+    def _prefill_forward_core_superchunk(
+        self,
+        mixed_qkv: torch.Tensor,
+        z: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        core_attn_out: torch.Tensor,
+        oproj_out: torch.Tensor,
+        super_chunk_size: int = 1024,
+    ):
+        if super_chunk_size <= 0:
+            raise ValueError(f"super_chunk_size must be > 0, got {super_chunk_size}")
+
+        forward_context = get_forward_context()
+        attn_metadata: AttentionMetadata = forward_context.attn_metadata
+        if attn_metadata is None:
+            # V1 profile run
+            return
+
+        assert isinstance(attn_metadata, dict)
+        attn_metadata = attn_metadata[self.prefix]
+        assert isinstance(attn_metadata, GDNAttentionMetadata)
+        assert attn_metadata.num_prefills > 0 and attn_metadata.num_decodes == 0
+        assert attn_metadata.spec_sequence_masks is None
+
+        has_initial_state = attn_metadata.has_initial_state
+        non_spec_query_start_loc = attn_metadata.non_spec_query_start_loc
+        non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor
+        assert has_initial_state is not None
+        assert non_spec_query_start_loc is not None
+        assert non_spec_state_indices_tensor is not None
+
+        self_kv_cache = self.kv_cache[forward_context.virtual_engine]
+        ssm_state = self_kv_cache[1]
+        num_actual_tokens = attn_metadata.num_actual_tokens
+        num_tokens = core_attn_out.size(0)
+        
+        if self.layer_idx == 1:
+            logger.info(f"!!!!!!!!!!!!!! _prefill_forward_core_superchunk: layer {self.layer_idx} processing {num_tokens} tokens")
+
+        if not enable_sp():
+            mixed_qkv = mixed_qkv[:num_actual_tokens]
+            b = b[:num_actual_tokens]
+            a = a[:num_actual_tokens]
+
+        # Flattened prefill inputs across all sequences:
+        # mixed_qkv [num_tokens, qkv_dim], z [num_tokens, num_v_heads, head_v_dim],
+        # b/a [num_tokens, num_v_heads].
+        seq_starts = non_spec_query_start_loc[:-1]
+        seq_lens = non_spec_query_start_loc[1:] - non_spec_query_start_loc[:-1]
+        max_seq_len = int(seq_lens.max().item())
+
+        conv_weights = self.conv1d.weight.view(
+            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+        )
+        conv_weights_T = conv_weights.transpose(0, 1)
+        out_proj_bias = (
+            None
+            if (self.out_proj.tp_rank > 0 or self.out_proj.skip_bias_add)
+            else self.out_proj.bias
+        )
+        assert self.out_proj.quant_method is not None
+
+        maybe_save_kv_layer_to_connector("", [])
+
+        for chunk_base in range(0, max_seq_len, super_chunk_size):
+            chunk_lens = torch.clamp(seq_lens - chunk_base, min=0, max=super_chunk_size)
+            active_mask = chunk_lens > 0
+            if not torch.any(active_mask):
+                continue
+
+            active_chunk_lens = chunk_lens[active_mask]
+            chunk_state_indices = non_spec_state_indices_tensor[active_mask]
+            if chunk_base == 0:
+                chunk_has_initial_state = has_initial_state[active_mask]
+            else:
+                chunk_has_initial_state = torch.ones_like(has_initial_state[active_mask])
+
+            # Local sequence metadata for one super-chunk:
+            # chunk_cu_seqlens [num_active_seqs + 1], chunk_state_indices [num_active_seqs].
+            chunk_cu_seqlens = torch.zeros(
+                active_chunk_lens.numel() + 1,
+                dtype=non_spec_query_start_loc.dtype,
+                device=non_spec_query_start_loc.device,
+            )
+            torch.cumsum(active_chunk_lens, dim=0, out=chunk_cu_seqlens[1:])
+
+            active_seq_starts = seq_starts[active_mask] + chunk_base
+            chunk_token_indices_list = []
+            for seq_start, chunk_len in zip(
+                active_seq_starts.unbind(0), active_chunk_lens.unbind(0)
+            ):
+                chunk_len_int = int(chunk_len.item())
+                chunk_token_indices_list.append(
+                    seq_start
+                    + torch.arange(
+                        chunk_len_int,
+                        device=seq_start.device,
+                        dtype=seq_start.dtype,
+                    )
+                )
+            chunk_token_indices = torch.cat(chunk_token_indices_list, dim=0).to(torch.long)
+
+            # Gather one super-chunk per active sequence:
+            # mixed_qkv_chunk [chunk_num_tokens, qkv_dim],
+            # z_chunk [chunk_num_tokens, num_v_heads, head_v_dim],
+            # b_chunk/a_chunk [chunk_num_tokens, num_v_heads].
+            mixed_qkv_chunk = mixed_qkv.index_select(0, chunk_token_indices)
+            z_chunk = z.index_select(0, chunk_token_indices)
+            b_chunk = b.index_select(0, chunk_token_indices)
+            a_chunk = a.index_select(0, chunk_token_indices)
+
+            mixed_qkv_chunk = torch.ops._C_ascend.causal_conv1d_fn(
+                mixed_qkv_chunk,
+                conv_weights_T,
+                self.conv1d.bias,
+                activation=self.activation,
+                conv_state=self_kv_cache[0],
+                has_initial_state=chunk_has_initial_state,
+                non_spec_state_indices_tensor=chunk_state_indices,
+                non_spec_query_start_loc=chunk_cu_seqlens,
+                pad_slot_id=PAD_SLOT_ID,
+            )
+
+            # Rearranged attention inputs:
+            # q/k [1, chunk_num_tokens, num_k_heads, head_k_dim],
+            # v [1, chunk_num_tokens, num_v_heads, head_v_dim].
+            query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(
+                mixed_qkv_chunk
+            )
+            g, beta = fused_gdn_gating_patch(self.A_log, a_chunk, b_chunk, self.dt_bias)
+
+            # Cache layout change:
+            # ssm_state[...] [num_active_seqs, num_v_heads, head_v_dim, head_k_dim]
+            # -> initial_state [num_active_seqs, num_v_heads, head_k_dim, head_v_dim].
+            initial_state = ssm_state[chunk_state_indices].transpose(-1, -2).contiguous()
+            if chunk_base == 0:
+                initial_state[~chunk_has_initial_state, ...] = 0
+            core_attn_out_chunk, last_recurrent_state = chunk_gated_delta_rule(
+                q=query_non_spec,
+                k=key_non_spec,
+                v=value_non_spec,
+                g=g,
+                beta=beta,
+                initial_state=initial_state,
+                output_final_state=True,
+                cu_seqlens=chunk_cu_seqlens,
+                head_first=False,
+                use_qk_l2norm_in_kernel=True,
+            )
+            ssm_state[chunk_state_indices] = (
+                last_recurrent_state.transpose(-1, -2).contiguous().to(ssm_state.dtype)
+            )
+
+            # Scatter recurrent outputs back to the original flattened token order:
+            # core_attn_out_chunk.squeeze(0) [chunk_num_tokens, num_v_heads, head_v_dim].
+            core_attn_out_chunk = core_attn_out_chunk.squeeze(0)
+            core_attn_out.index_copy_(0, chunk_token_indices, core_attn_out_chunk)
+
+            # Output projection is per token, so the chunk-local path is equivalent to
+            # the full-tensor path:
+            # [chunk_num_tokens, num_v_heads, head_v_dim] -> [-1, head_v_dim]
+            # -> [chunk_num_tokens, hidden_parallel].
+            core_attn_out_chunk_2d = core_attn_out_chunk.reshape(
+                -1, core_attn_out_chunk.shape[-1]
+            )
+            z_chunk_2d = z_chunk.reshape(-1, z_chunk.shape[-1])
+            core_attn_out_chunk = self.norm(core_attn_out_chunk_2d, z_chunk_2d)
+            core_attn_out_chunk = core_attn_out_chunk.reshape(z_chunk.shape)
+            core_attn_out_chunk = rearrange(core_attn_out_chunk, "... h d -> ... (h d)")
+
+            output_parallel = self.out_proj.quant_method.apply(
+                self.out_proj, core_attn_out_chunk, out_proj_bias
+            )
+            if self.out_proj.reduce_results and self.out_proj.tp_size > 1:
+                output_parallel = tensor_model_parallel_all_reduce(output_parallel)
+            oproj_out.index_copy_(0, chunk_token_indices, output_parallel)
+
+        if enable_sp() and num_tokens > num_actual_tokens:
+            tail_core_attn_out = core_attn_out[num_actual_tokens:num_tokens]
+            tail_z = z[num_actual_tokens:num_tokens]
+            tail_core_attn_out = tail_core_attn_out.reshape(
+                -1, tail_core_attn_out.shape[-1]
+            )
+            tail_z = tail_z.reshape(-1, tail_z.shape[-1])
+            tail_core_attn_out = self.norm(tail_core_attn_out, tail_z)
+            tail_core_attn_out = tail_core_attn_out.reshape(
+                z[num_actual_tokens:num_tokens].shape
+            )
+            tail_core_attn_out = rearrange(tail_core_attn_out, "... h d -> ... (h d)")
+
+            output_parallel = self.out_proj.quant_method.apply(
+                self.out_proj, tail_core_attn_out, out_proj_bias
+            )
+            if self.out_proj.reduce_results and self.out_proj.tp_size > 1:
+                output_parallel = tensor_model_parallel_all_reduce(output_parallel)
+            oproj_out[num_actual_tokens:num_tokens] = output_parallel
+
     def _forward_core(
         self,
         mixed_qkv: torch.Tensor,
@@ -435,6 +633,9 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
 Qwen3NextGatedDeltaNet.forward = AscendQwen3Next_GatedDeltaNet.forward
 Qwen3NextGatedDeltaNet._forward_core = AscendQwen3Next_GatedDeltaNet._forward_core
 Qwen3NextGatedDeltaNet._prefill_forward_core = AscendQwen3Next_GatedDeltaNet._prefill_forward_core
+Qwen3NextGatedDeltaNet._prefill_forward_core_superchunk = (
+    AscendQwen3Next_GatedDeltaNet._prefill_forward_core_superchunk
+)
 
 def gdn_fused_attention_oproj(
     mixed_qkv: torch.Tensor,
@@ -452,7 +653,7 @@ def gdn_fused_attention_oproj(
     """
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
-    self._prefill_forward_core(
+    self._prefill_forward_core_superchunk(
         mixed_qkv=mixed_qkv,
         z=z,
         b=b,
