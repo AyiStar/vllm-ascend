@@ -29,6 +29,7 @@ from vllm.triton_utils import triton
 from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
@@ -65,6 +66,31 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
             self.head_k_dim,
             self.head_v_dim,
         )
+        
+        forward_context = get_forward_context()
+        attn_metadata: AttentionMetadata = forward_context.attn_metadata
+        if (attn_metadata is not None):
+            assert isinstance(attn_metadata, dict)
+            attn_metadata = attn_metadata[self.prefix]
+            assert isinstance(attn_metadata, GDNAttentionMetadata)
+            if (attn_metadata.num_prefills > 0) and (attn_metadata.num_decodes == 0):
+                # logger.info("!!!!!!!!!!!!!! Route to _prefill_forward_core")
+                core_attn_out = torch.zeros(
+                    (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+                torch.ops.vllm.gdn_fused_attention_oproj(
+                    mixed_qkv,
+                    z,
+                    b,
+                    a,
+                    core_attn_out,
+                    output,
+                    self.prefix,
+                )
+                return
+            
 
         # ============================================================
         # Part 2: Core Attention (Custom Op)
@@ -97,22 +123,6 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
 
-        """ TODO
-        需要将self.out_proj(core_attn_out)操作展开
-
-        self.out_proj的定义如下：
-        self.out_proj = AscendRowParallelLinear(
-            self.value_dim,
-            self.hidden_size,
-            bias=False,
-            input_is_parallel=True,
-            quant_config=quant_config,
-            prefix=f"{prefix}.out_proj",
-        )
-        AscendRowParallelLinear的定义在vllm-ascend/vllm_ascend/ops/linear.py，其继承自vllm的RowParallelLinear；
-        RowParallelLinear的定义在vllm/vllm/model_executor/layers/linear.py
-
-        """
         # logger.info("!!!!!!!!!!!!!!!!!!!! bhy !!!!!!!!!!!!!!!!!!!!!")
         out_proj_bias = None if (self.out_proj.tp_rank > 0 or self.out_proj.skip_bias_add) else self.out_proj.bias
         assert self.out_proj.quant_method is not None
@@ -124,11 +134,13 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
     def _prefill_forward_core(
         self,
         mixed_qkv: torch.Tensor,
+        z: torch.Tensor,
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
         oproj_out: torch.Tensor,
     ):
+        # logger.info("!!!!!!!!!!!!!! start _prefill_forward_core")
         forward_context = get_forward_context()
         attn_metadata: AttentionMetadata = forward_context.attn_metadata
         if attn_metadata is None:
@@ -147,6 +159,8 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
         self_kv_cache = self.kv_cache[forward_context.virtual_engine]
         ssm_state = self_kv_cache[1]
         num_actual_tokens = attn_metadata.num_actual_tokens
+        num_tokens = core_attn_out.size(0)
+        # logger.info(f"!!!!!!!!!!!!!! _prefill_forward_core: processing {num_tokens} tokens")
 
         if not enable_sp():
             mixed_qkv = mixed_qkv[:num_actual_tokens]
@@ -211,8 +225,8 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
         assert self.out_proj.quant_method is not None
         output_parallel = self.out_proj.quant_method.apply(self.out_proj, core_attn_out, out_proj_bias)
         if self.out_proj.reduce_results and self.out_proj.tp_size > 1:
-            output_parallel = tensor_model_parall
-        oproj_output[:num_tokens] = output_parallel
+            output_parallel = tensor_model_parallel_all_reduce(output_parallel)
+        oproj_out[:num_tokens] = output_parallel
 
     def _forward_core(
         self,
@@ -420,3 +434,49 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
 
 Qwen3NextGatedDeltaNet.forward = AscendQwen3Next_GatedDeltaNet.forward
 Qwen3NextGatedDeltaNet._forward_core = AscendQwen3Next_GatedDeltaNet._forward_core
+Qwen3NextGatedDeltaNet._prefill_forward_core = AscendQwen3Next_GatedDeltaNet._prefill_forward_core
+
+def gdn_fused_attention_oproj(
+    mixed_qkv: torch.Tensor,
+    z: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    oproj_out: torch.Tensor,
+    layer_name: str,
+) -> None:
+    """
+    Custom op for the core attention computation.
+    Only handles the convolution + recurrent attention part.
+    Input/output projections are handled outside this op.
+    """
+    forward_context: ForwardContext = get_forward_context()
+    self = forward_context.no_compile_layers[layer_name]
+    self._prefill_forward_core(
+        mixed_qkv=mixed_qkv,
+        z=z,
+        b=b,
+        a=a,
+        core_attn_out=core_attn_out,
+        oproj_out=oproj_out,
+    )
+
+
+def gdn_fused_attention_oproj_fake(
+    mixed_qkv: torch.Tensor,
+    z: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    layer_name: str,
+) -> None:
+    """Fake implementation for torch.compile."""
+    return
+
+
+direct_register_custom_op(
+    op_name="gdn_fused_attention_oproj",
+    op_func=gdn_fused_attention_oproj,
+    mutates_args=["core_attn_out", "oproj_out"],
+    fake_impl=gdn_fused_attention_oproj_fake,
+)
