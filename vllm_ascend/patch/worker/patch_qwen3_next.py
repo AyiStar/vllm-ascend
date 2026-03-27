@@ -26,6 +26,7 @@ from vllm.model_executor.layers.fla.ops.l2norm import l2norm_fwd
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
 from vllm.model_executor.models.qwen3_next import Qwen3NextGatedDeltaNet
 from vllm.triton_utils import triton
+from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -48,6 +49,7 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
         2. Core attention (custom op)
         3. Output projection
         """
+        debug_kernel = False
 
         # ============================================================
         # Part 1: Input Projection
@@ -68,6 +70,7 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
         forward_context = get_forward_context()
         attn_metadata: AttentionMetadata = forward_context.attn_metadata
         if (attn_metadata is not None):
+        # if False:
             assert isinstance(attn_metadata, dict)
             attn_metadata = attn_metadata[self.prefix]
             assert isinstance(attn_metadata, GDNAttentionMetadata)
@@ -78,6 +81,9 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
                     dtype=hidden_states.dtype,
                     device=hidden_states.device,
                 )
+                if debug_kernel:
+                    conv_state, ssm_state = self.kv_cache[forward_context.virtual_engine]
+                    conv_state_init, ssm_state_init = conv_state.clone(), ssm_state.clone()
                 torch.ops.vllm.gdn_fused_attention_oproj(
                     mixed_qkv,
                     z,
@@ -87,8 +93,18 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
                     output,
                     self.prefix,
                 )
+                if debug_kernel:
+                    conv_state_fused, ssm_state_fused = conv_state.clone(), ssm_state.clone()
+                    core_attn_out_ref, output_ref = torch.zeros_like(core_attn_out), torch.zeros_like(output)
+                    conv_state.copy_(conv_state_init)
+                    ssm_state.copy_(ssm_state_init)
+                    self._prefill_forward_core(mixed_qkv, z, b, a, core_attn_out_ref, output_ref)
+                    torch.testing.assert_close(core_attn_out, core_attn_out_ref, rtol=1e-2, atol=1e-2)
+                    torch.testing.assert_close(output[:num_tokens], output_ref[:num_tokens], rtol=1e-2, atol=1e-2)
+                    conv_state.copy_(conv_state_fused)
+                    ssm_state.copy_(ssm_state_fused)
+                    logger.info("!!!!!!!!!!!!!! Layer {self.layer_idx} test passed")
                 return
-            
 
         # ============================================================
         # Part 2: Core Attention (Custom Op)
@@ -234,7 +250,8 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
         oproj_out: torch.Tensor,
-        super_chunk_size: int = 4096,
+        # super_chunk_size: int = 16384,
+        super_chunk_size: int = 32768,
     ):
         if super_chunk_size <= 0:
             raise ValueError(f"super_chunk_size must be > 0, got {super_chunk_size}")
@@ -279,6 +296,8 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
         seq_starts = non_spec_query_start_loc[:-1]
         seq_lens = non_spec_query_start_loc[1:] - non_spec_query_start_loc[:-1]
         max_seq_len = int(seq_lens.max().item())
+        num_seqs = seq_lens.numel()
+        num_super_chunks = (max_seq_len + super_chunk_size - 1) // super_chunk_size
 
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
@@ -313,19 +332,30 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
             mixed_qkv_actual
         )
         g, beta = fused_gdn_gating_patch(self.A_log, a_actual, b_actual, self.dt_bias)
+        recurrent_state = ssm_state[non_spec_state_indices_tensor].transpose(-1, -2).contiguous()
+        core_stage = torch.empty(
+            (num_seqs, num_super_chunks, super_chunk_size, *core_attn_out.shape[1:]),
+            dtype=core_attn_out.dtype,
+            device=core_attn_out.device,
+        )
+        oproj_stage = torch.empty(
+            (num_seqs, num_super_chunks, super_chunk_size, oproj_out.shape[-1]),
+            dtype=oproj_out.dtype,
+            device=oproj_out.device,
+        )
 
         chunk_descriptors = []
-        for chunk_base in range(0, max_seq_len, super_chunk_size):
+        for chunk_idx, chunk_base in enumerate(range(0, max_seq_len, super_chunk_size)):
             chunk_lens = torch.clamp(seq_lens - chunk_base, min=0, max=super_chunk_size)
             active_mask = chunk_lens > 0
             if not torch.any(active_mask):
                 continue
 
             active_chunk_lens = chunk_lens[active_mask]
-            chunk_state_indices = non_spec_state_indices_tensor[active_mask]
+            active_seq_indices = active_mask.nonzero(as_tuple=False).flatten()
 
             # Local sequence view for one super-chunk:
-            # chunk_cu_seqlens [num_active_seqs + 1], chunk_state_indices [num_active_seqs],
+            # chunk_cu_seqlens [num_active_seqs + 1], active_seq_indices [num_active_seqs],
             # chunk_token_indices [chunk_num_tokens] in flattened token order.
             chunk_cu_seqlens = torch.zeros(
                 active_chunk_lens.numel() + 1,
@@ -351,15 +381,23 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
             chunk_token_indices = torch.cat(chunk_token_indices_list, dim=0).to(torch.long)
             chunk_descriptors.append(
                 (
+                    chunk_idx,
                     chunk_base,
-                    active_mask,
-                    chunk_state_indices,
+                    active_seq_indices,
+                    active_chunk_lens,
                     chunk_cu_seqlens,
                     chunk_token_indices,
                 )
             )
 
-        for chunk_base, active_mask, chunk_state_indices, chunk_cu_seqlens, chunk_token_indices in chunk_descriptors:
+        for (
+            chunk_idx,
+            chunk_base,
+            active_seq_indices,
+            active_chunk_lens,
+            chunk_cu_seqlens,
+            chunk_token_indices,
+        ) in chunk_descriptors:
             # Gather one recurrent super-chunk from the full-token tensors:
             # q/k [1, chunk_num_tokens, num_k_heads, head_k_dim],
             # v [1, chunk_num_tokens, num_v_heads, head_v_dim],
@@ -376,9 +414,9 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
             # ssm_state[...] [num_active_seqs, num_v_heads, head_v_dim, head_k_dim]
             # -> initial_state [num_active_seqs, num_v_heads, head_k_dim, head_v_dim]
             # -> last_recurrent_state with the same kernel layout.
-            initial_state = ssm_state[chunk_state_indices].transpose(-1, -2).contiguous()
-            if chunk_base == 0:
-                chunk_has_initial_state = has_initial_state[active_mask]
+            initial_state = recurrent_state[active_seq_indices].contiguous()
+            if chunk_idx == 0:
+                chunk_has_initial_state = has_initial_state[active_seq_indices]
                 initial_state[~chunk_has_initial_state, ...] = 0
             core_attn_out_chunk, last_recurrent_state = chunk_gated_delta_rule(
                 q=query_chunk,
@@ -392,14 +430,15 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
                 head_first=False,
                 use_qk_l2norm_in_kernel=True,
             )
-            ssm_state[chunk_state_indices] = (
-                last_recurrent_state.transpose(-1, -2).contiguous().to(ssm_state.dtype)
+            recurrent_state[active_seq_indices] = last_recurrent_state.to(
+                recurrent_state.dtype
             )
 
-            # Scatter recurrent outputs back to the original flattened token order:
-            # core_attn_out_chunk.squeeze(0) [chunk_num_tokens, num_v_heads, head_v_dim].
+            # Packed chunk outputs are first written into staged tensors
+            # [num_seqs, num_super_chunks, super_chunk_size, ...] using only
+            # contiguous slice copies. Final flat varlen layout is restored
+            # after all super-chunks complete.
             core_attn_out_chunk = core_attn_out_chunk.squeeze(0)
-            core_attn_out.index_copy_(0, chunk_token_indices, core_attn_out_chunk)
 
             # Output projection stays chunk-local:
             # [chunk_num_tokens, num_v_heads, head_v_dim] -> [-1, head_v_dim]
@@ -408,16 +447,54 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
                 -1, core_attn_out_chunk.shape[-1]
             )
             z_chunk_2d = z_chunk.reshape(-1, z_chunk.shape[-1])
-            core_attn_out_chunk = self.norm(core_attn_out_chunk_2d, z_chunk_2d)
-            core_attn_out_chunk = core_attn_out_chunk.reshape(z_chunk.shape)
-            core_attn_out_chunk = rearrange(core_attn_out_chunk, "... h d -> ... (h d)")
+            core_attn_out_chunk_2d = self.norm(core_attn_out_chunk_2d, z_chunk_2d)
+            core_attn_out_chunk = core_attn_out_chunk_2d.reshape(z_chunk.shape)  # [chunk_num_tokens, num_v_heads, head_v_dim]
+            core_attn_out_chunk_2d_ = rearrange(core_attn_out_chunk, "... h d -> ... (h d)") # [chunk_num_tokens, num_v_heads * head_v_dim]
 
             output_parallel = self.out_proj.quant_method.apply(
-                self.out_proj, core_attn_out_chunk, out_proj_bias
+                self.out_proj, core_attn_out_chunk_2d_, out_proj_bias
             )
             if self.out_proj.reduce_results and self.out_proj.tp_size > 1:
                 output_parallel = tensor_model_parallel_all_reduce(output_parallel)
-            oproj_out.index_copy_(0, chunk_token_indices, output_parallel)
+
+            # TODO parapllelize in batch
+            src_offset = 0
+            for seq_idx, chunk_len in zip(
+                active_seq_indices.unbind(0), active_chunk_lens.unbind(0)
+            ):
+                seq_idx_int = int(seq_idx.item())
+                chunk_len_int = int(chunk_len.item())
+                core_stage[seq_idx_int, chunk_idx, :chunk_len_int].copy_(
+                    core_attn_out_chunk[src_offset : src_offset + chunk_len_int]
+                )
+                oproj_stage[seq_idx_int, chunk_idx, :chunk_len_int].copy_(
+                    output_parallel[src_offset : src_offset + chunk_len_int]
+                )
+                src_offset += chunk_len_int
+
+        ssm_state[non_spec_state_indices_tensor] = (
+            recurrent_state.transpose(-1, -2).contiguous().to(ssm_state.dtype)
+        )
+        core_stage = core_stage.reshape(
+            num_seqs, num_super_chunks * super_chunk_size, *core_attn_out.shape[1:]
+        )
+        oproj_stage = oproj_stage.reshape(
+            num_seqs, num_super_chunks * super_chunk_size, oproj_out.shape[-1]
+        )
+        # The staged layout is chunk-major inside each sequence; flattening the
+        # chunk axes makes each sequence contiguous in time, so the final write
+        # back is a single continuous copy per sequence.
+        for seq_idx, (seq_start, seq_len) in enumerate(
+            zip(seq_starts.unbind(0), seq_lens.unbind(0))
+        ):
+            seq_start_int = int(seq_start.item())
+            seq_len_int = int(seq_len.item())
+            core_attn_out[seq_start_int : seq_start_int + seq_len_int].copy_(
+                core_stage[seq_idx, :seq_len_int]
+            )
+            oproj_out[seq_start_int : seq_start_int + seq_len_int].copy_(
+                oproj_stage[seq_idx, :seq_len_int]
+            )
 
         if enable_sp() and num_tokens > num_actual_tokens:
             tail_core_attn_out = core_attn_out[num_actual_tokens:num_tokens]
