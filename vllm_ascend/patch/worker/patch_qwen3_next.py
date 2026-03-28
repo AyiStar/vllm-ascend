@@ -115,14 +115,13 @@ def _make_chunk_payload_kernel(
     beta_packed_ptr,
     z_packed_ptr,
     max_chunk_tokens,
-    NUM_K_HEADS: tl.constexpr,
-    HEAD_K_DIM: tl.constexpr,
-    NUM_V_HEADS: tl.constexpr,
-    HEAD_V_DIM: tl.constexpr,
+    qk_width,
+    vv_width,
+    num_v_heads,
     BLOCK_ROWS: tl.constexpr,
-    BLOCK_K_DIM: tl.constexpr,
-    BLOCK_V_HEADS: tl.constexpr,
-    BLOCK_V_DIM: tl.constexpr,
+    BLOCK_QK_WIDTH: tl.constexpr,
+    BLOCK_VV_WIDTH: tl.constexpr,
+    BLOCK_G_WIDTH: tl.constexpr,
 ):
     chunk_idx = tl.program_id(axis=0)
     row_block_idx = tl.program_id(axis=1)
@@ -139,26 +138,17 @@ def _make_chunk_payload_kernel(
         )
         packed_row_indices = chunk_idx * max_chunk_tokens + row_offsets
 
-        qk_token_stride: tl.constexpr = NUM_K_HEADS * HEAD_K_DIM
-        vv_token_stride: tl.constexpr = NUM_V_HEADS * HEAD_V_DIM
-        gb_token_stride: tl.constexpr = NUM_V_HEADS
-
-        # q/k: [1, num_actual_tokens, num_k_heads, head_k_dim] ->
-        # [num_super_chunks, max_chunk_tokens, num_k_heads, head_k_dim].
-        for head_idx in tl.static_range(NUM_K_HEADS):
-            k_dim_offsets = tl.arange(0, BLOCK_K_DIM)
-            k_dim_mask = k_dim_offsets < HEAD_K_DIM
+        # q/k are viewed as [num_actual_tokens, qk_width] so the kernel can
+        # move a wider contiguous block instead of looping over heads.
+        for col_base in tl.range(0, qk_width, BLOCK_QK_WIDTH):
+            col_offsets = col_base + tl.arange(0, BLOCK_QK_WIDTH)
+            qk_mask = row_mask[:, None] & (col_offsets[None, :] < qk_width)
             qk_src_offsets = (
-                src_token_indices[:, None] * qk_token_stride
-                + head_idx * HEAD_K_DIM
-                + k_dim_offsets[None, :]
+                src_token_indices[:, None] * qk_width + col_offsets[None, :]
             )
             qk_dst_offsets = (
-                packed_row_indices[:, None] * qk_token_stride
-                + head_idx * HEAD_K_DIM
-                + k_dim_offsets[None, :]
+                packed_row_indices[:, None] * qk_width + col_offsets[None, :]
             )
-            qk_mask = row_mask[:, None] & k_dim_mask[None, :]
             tl.store(
                 query_packed_ptr + qk_dst_offsets,
                 tl.load(query_ptr + qk_src_offsets, mask=qk_mask, other=0),
@@ -170,23 +160,16 @@ def _make_chunk_payload_kernel(
                 mask=qk_mask,
             )
 
-        # v/z: [1, num_actual_tokens, num_v_heads, head_v_dim] or
-        # [num_actual_tokens, num_v_heads, head_v_dim] ->
-        # [num_super_chunks, max_chunk_tokens, num_v_heads, head_v_dim].
-        for head_idx in tl.static_range(NUM_V_HEADS):
-            v_dim_offsets = tl.arange(0, BLOCK_V_DIM)
-            v_dim_mask = v_dim_offsets < HEAD_V_DIM
+        # value/z use the same flattened [num_actual_tokens, vv_width] layout.
+        for col_base in tl.range(0, vv_width, BLOCK_VV_WIDTH):
+            col_offsets = col_base + tl.arange(0, BLOCK_VV_WIDTH)
+            vv_mask = row_mask[:, None] & (col_offsets[None, :] < vv_width)
             vv_src_offsets = (
-                src_token_indices[:, None] * vv_token_stride
-                + head_idx * HEAD_V_DIM
-                + v_dim_offsets[None, :]
+                src_token_indices[:, None] * vv_width + col_offsets[None, :]
             )
             vv_dst_offsets = (
-                packed_row_indices[:, None] * vv_token_stride
-                + head_idx * HEAD_V_DIM
-                + v_dim_offsets[None, :]
+                packed_row_indices[:, None] * vv_width + col_offsets[None, :]
             )
-            vv_mask = row_mask[:, None] & v_dim_mask[None, :]
             tl.store(
                 value_packed_ptr + vv_dst_offsets,
                 tl.load(value_ptr + vv_src_offsets, mask=vv_mask, other=0),
@@ -198,27 +181,25 @@ def _make_chunk_payload_kernel(
                 mask=vv_mask,
             )
 
-        # g/beta: [1, num_actual_tokens, num_v_heads] ->
-        # [num_super_chunks, max_chunk_tokens, num_v_heads].
-        v_head_offsets = tl.arange(0, BLOCK_V_HEADS)
-        v_head_mask = v_head_offsets < NUM_V_HEADS
-        gb_src_offsets = (
-            src_token_indices[:, None] * gb_token_stride + v_head_offsets[None, :]
-        )
-        gb_dst_offsets = (
-            packed_row_indices[:, None] * gb_token_stride + v_head_offsets[None, :]
-        )
-        gb_mask = row_mask[:, None] & v_head_mask[None, :]
-        tl.store(
-            g_packed_ptr + gb_dst_offsets,
-            tl.load(g_ptr + gb_src_offsets, mask=gb_mask, other=0),
-            mask=gb_mask,
-        )
-        tl.store(
-            beta_packed_ptr + gb_dst_offsets,
-            tl.load(beta_ptr + gb_src_offsets, mask=gb_mask, other=0),
-            mask=gb_mask,
-        )
+        for col_base in tl.range(0, num_v_heads, BLOCK_G_WIDTH):
+            col_offsets = col_base + tl.arange(0, BLOCK_G_WIDTH)
+            gb_mask = row_mask[:, None] & (col_offsets[None, :] < num_v_heads)
+            gb_src_offsets = (
+                src_token_indices[:, None] * num_v_heads + col_offsets[None, :]
+            )
+            gb_dst_offsets = (
+                packed_row_indices[:, None] * num_v_heads + col_offsets[None, :]
+            )
+            tl.store(
+                g_packed_ptr + gb_dst_offsets,
+                tl.load(g_ptr + gb_src_offsets, mask=gb_mask, other=0),
+                mask=gb_mask,
+            )
+            tl.store(
+                beta_packed_ptr + gb_dst_offsets,
+                tl.load(beta_ptr + gb_src_offsets, mask=gb_mask, other=0),
+                mask=gb_mask,
+            )
 
 
 def make_chunk_data(
@@ -367,6 +348,8 @@ def make_chunk_data(
     head_k_dim = query_non_spec.shape[3]
     num_v_heads = value_non_spec.shape[2]
     head_v_dim = value_non_spec.shape[3]
+    qk_width = num_k_heads * head_k_dim
+    vv_width = num_v_heads * head_v_dim
 
     active_seq_indices_padded = torch.full(
         (num_super_chunks, num_seqs),
@@ -399,14 +382,17 @@ def make_chunk_data(
         dtype=torch.int32,
         device=device,
     )
-    query_packed = torch.empty(
-        (num_super_chunks, max_chunk_tokens, num_k_heads, head_k_dim),
+    # Internal staging keeps q/k/v/z flattened on the feature axis so the
+    # payload kernel can issue wider contiguous copies; outputs are viewed back
+    # to [..., heads, head_dim] before returning.
+    query_packed_flat = torch.empty(
+        (num_super_chunks, max_chunk_tokens, qk_width),
         dtype=query_non_spec.dtype,
         device=device,
     )
-    key_packed = torch.empty_like(query_packed)
-    value_packed = torch.empty(
-        (num_super_chunks, max_chunk_tokens, num_v_heads, head_v_dim),
+    key_packed_flat = torch.empty_like(query_packed_flat)
+    value_packed_flat = torch.empty(
+        (num_super_chunks, max_chunk_tokens, vv_width),
         dtype=value_non_spec.dtype,
         device=device,
     )
@@ -416,8 +402,8 @@ def make_chunk_data(
         device=device,
     )
     beta_packed = torch.empty_like(g_packed)
-    z_packed = torch.empty(
-        (num_super_chunks, max_chunk_tokens, num_v_heads, head_v_dim),
+    z_packed_flat = torch.empty(
+        (num_super_chunks, max_chunk_tokens, vv_width),
         dtype=z_actual.dtype,
         device=device,
     )
@@ -450,21 +436,20 @@ def make_chunk_data(
         g,
         beta,
         z_actual,
-        query_packed,
-        key_packed,
-        value_packed,
+        query_packed_flat,
+        key_packed_flat,
+        value_packed_flat,
         g_packed,
         beta_packed,
-        z_packed,
+        z_packed_flat,
         max_chunk_tokens,
-        NUM_K_HEADS=num_k_heads,
-        HEAD_K_DIM=head_k_dim,
-        NUM_V_HEADS=num_v_heads,
-        HEAD_V_DIM=head_v_dim,
+        qk_width,
+        vv_width,
+        num_v_heads,
         BLOCK_ROWS=BLOCK_TOKENS,
-        BLOCK_K_DIM=triton.next_power_of_2(head_k_dim),
-        BLOCK_V_HEADS=triton.next_power_of_2(num_v_heads),
-        BLOCK_V_DIM=triton.next_power_of_2(head_v_dim),
+        BLOCK_QK_WIDTH=min(triton.next_power_of_2(qk_width), 256),
+        BLOCK_VV_WIDTH=min(triton.next_power_of_2(vv_width), 256),
+        BLOCK_G_WIDTH=min(triton.next_power_of_2(num_v_heads), 128),
     )
 
     chunk_token_counts_cpu = chunk_token_counts.cpu().tolist()
@@ -493,12 +478,28 @@ def make_chunk_data(
                 chunk_token_indices_packed[chunk_idx, :token_count].to(torch.long),
             )
         )
-        query_chunks.append(query_packed[chunk_idx : chunk_idx + 1, :token_count])
-        key_chunks.append(key_packed[chunk_idx : chunk_idx + 1, :token_count])
-        value_chunks.append(value_packed[chunk_idx : chunk_idx + 1, :token_count])
+        query_chunks.append(
+            query_packed_flat[chunk_idx : chunk_idx + 1, :token_count].view(
+                1, token_count, num_k_heads, head_k_dim
+            )
+        )
+        key_chunks.append(
+            key_packed_flat[chunk_idx : chunk_idx + 1, :token_count].view(
+                1, token_count, num_k_heads, head_k_dim
+            )
+        )
+        value_chunks.append(
+            value_packed_flat[chunk_idx : chunk_idx + 1, :token_count].view(
+                1, token_count, num_v_heads, head_v_dim
+            )
+        )
         g_chunks.append(g_packed[chunk_idx : chunk_idx + 1, :token_count])
         beta_chunks.append(beta_packed[chunk_idx : chunk_idx + 1, :token_count])
-        z_chunks.append(z_packed[chunk_idx, :token_count])
+        z_chunks.append(
+            z_packed_flat[chunk_idx, :token_count].view(
+                token_count, num_v_heads, head_v_dim
+            )
+        )
 
     return (
         chunk_descriptors,
