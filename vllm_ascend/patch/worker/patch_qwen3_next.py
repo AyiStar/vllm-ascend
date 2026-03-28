@@ -25,7 +25,7 @@ from vllm.model_executor.layers.fla.ops import chunk_gated_delta_rule
 from vllm.model_executor.layers.fla.ops.l2norm import l2norm_fwd
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
 from vllm.model_executor.models.qwen3_next import Qwen3NextGatedDeltaNet
-from vllm.triton_utils import triton
+from vllm.triton_utils import tl, triton
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
@@ -36,6 +36,480 @@ from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
 from vllm_ascend.utils import enable_sp
+
+
+@triton.jit
+def _make_chunk_metadata_kernel(
+    seq_starts_ptr,
+    seq_lens_ptr,
+    active_seq_indices_ptr,
+    active_chunk_lens_ptr,
+    chunk_cu_seqlens_ptr,
+    chunk_token_counts_ptr,
+    chunk_num_active_ptr,
+    chunk_token_indices_ptr,
+    num_seqs,
+    max_chunk_tokens,
+    super_chunk_size,
+    BLOCK_TOKENS: tl.constexpr,
+):
+    chunk_idx = tl.program_id(0)
+    chunk_base = chunk_idx * super_chunk_size
+    active_count = 0
+    running_tokens = 0
+
+    active_row_start = chunk_idx * num_seqs
+    cu_row_start = chunk_idx * (num_seqs + 1)
+    token_row_start = chunk_idx * max_chunk_tokens
+    tl.store(chunk_cu_seqlens_ptr + cu_row_start, 0)
+
+    # Each program scans all sequences once and packs the current super-chunk
+    # into sequence-major flattened token order.
+    for seq_idx in tl.range(0, num_seqs):
+        seq_len = tl.load(seq_lens_ptr + seq_idx)
+        remaining = seq_len - chunk_base
+        chunk_len = tl.where(remaining > 0, remaining, 0)
+        chunk_len = tl.minimum(chunk_len, super_chunk_size)
+        if chunk_len > 0:
+            tl.store(active_seq_indices_ptr + active_row_start + active_count, seq_idx)
+            tl.store(active_chunk_lens_ptr + active_row_start + active_count, chunk_len)
+            tl.store(
+                chunk_cu_seqlens_ptr + cu_row_start + active_count + 1,
+                running_tokens + chunk_len,
+            )
+
+            seq_start = tl.load(seq_starts_ptr + seq_idx) + chunk_base
+            for token_base in tl.range(0, super_chunk_size, BLOCK_TOKENS):
+                token_offsets = token_base + tl.arange(0, BLOCK_TOKENS)
+                token_mask = token_offsets < chunk_len
+                tl.store(
+                    chunk_token_indices_ptr
+                    + token_row_start
+                    + running_tokens
+                    + token_offsets,
+                    seq_start + token_offsets,
+                    mask=token_mask,
+                )
+
+            active_count += 1
+            running_tokens += chunk_len
+
+    tl.store(chunk_num_active_ptr + chunk_idx, active_count)
+    tl.store(chunk_token_counts_ptr + chunk_idx, running_tokens)
+
+
+@triton.jit
+def _make_chunk_payload_kernel(
+    chunk_token_indices_ptr,
+    chunk_token_counts_ptr,
+    query_ptr,
+    key_ptr,
+    value_ptr,
+    g_ptr,
+    beta_ptr,
+    z_ptr,
+    query_packed_ptr,
+    key_packed_ptr,
+    value_packed_ptr,
+    g_packed_ptr,
+    beta_packed_ptr,
+    z_packed_ptr,
+    max_chunk_tokens,
+    NUM_K_HEADS: tl.constexpr,
+    HEAD_K_DIM: tl.constexpr,
+    NUM_V_HEADS: tl.constexpr,
+    HEAD_V_DIM: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_K_DIM: tl.constexpr,
+    BLOCK_V_HEADS: tl.constexpr,
+    BLOCK_V_DIM: tl.constexpr,
+):
+    chunk_idx = tl.program_id(axis=0)
+    row_block_idx = tl.program_id(axis=1)
+    block_row_start = row_block_idx * BLOCK_ROWS
+    token_count = tl.load(chunk_token_counts_ptr + chunk_idx)
+
+    if block_row_start < token_count:
+        row_offsets = block_row_start + tl.arange(0, BLOCK_ROWS)
+        row_mask = row_offsets < token_count
+        src_token_indices = tl.load(
+            chunk_token_indices_ptr + chunk_idx * max_chunk_tokens + row_offsets,
+            mask=row_mask,
+            other=0,
+        )
+        packed_row_indices = chunk_idx * max_chunk_tokens + row_offsets
+
+        qk_token_stride: tl.constexpr = NUM_K_HEADS * HEAD_K_DIM
+        vv_token_stride: tl.constexpr = NUM_V_HEADS * HEAD_V_DIM
+        gb_token_stride: tl.constexpr = NUM_V_HEADS
+
+        # q/k: [1, num_actual_tokens, num_k_heads, head_k_dim] ->
+        # [num_super_chunks, max_chunk_tokens, num_k_heads, head_k_dim].
+        for head_idx in tl.static_range(NUM_K_HEADS):
+            k_dim_offsets = tl.arange(0, BLOCK_K_DIM)
+            k_dim_mask = k_dim_offsets < HEAD_K_DIM
+            qk_src_offsets = (
+                src_token_indices[:, None] * qk_token_stride
+                + head_idx * HEAD_K_DIM
+                + k_dim_offsets[None, :]
+            )
+            qk_dst_offsets = (
+                packed_row_indices[:, None] * qk_token_stride
+                + head_idx * HEAD_K_DIM
+                + k_dim_offsets[None, :]
+            )
+            qk_mask = row_mask[:, None] & k_dim_mask[None, :]
+            tl.store(
+                query_packed_ptr + qk_dst_offsets,
+                tl.load(query_ptr + qk_src_offsets, mask=qk_mask, other=0),
+                mask=qk_mask,
+            )
+            tl.store(
+                key_packed_ptr + qk_dst_offsets,
+                tl.load(key_ptr + qk_src_offsets, mask=qk_mask, other=0),
+                mask=qk_mask,
+            )
+
+        # v/z: [1, num_actual_tokens, num_v_heads, head_v_dim] or
+        # [num_actual_tokens, num_v_heads, head_v_dim] ->
+        # [num_super_chunks, max_chunk_tokens, num_v_heads, head_v_dim].
+        for head_idx in tl.static_range(NUM_V_HEADS):
+            v_dim_offsets = tl.arange(0, BLOCK_V_DIM)
+            v_dim_mask = v_dim_offsets < HEAD_V_DIM
+            vv_src_offsets = (
+                src_token_indices[:, None] * vv_token_stride
+                + head_idx * HEAD_V_DIM
+                + v_dim_offsets[None, :]
+            )
+            vv_dst_offsets = (
+                packed_row_indices[:, None] * vv_token_stride
+                + head_idx * HEAD_V_DIM
+                + v_dim_offsets[None, :]
+            )
+            vv_mask = row_mask[:, None] & v_dim_mask[None, :]
+            tl.store(
+                value_packed_ptr + vv_dst_offsets,
+                tl.load(value_ptr + vv_src_offsets, mask=vv_mask, other=0),
+                mask=vv_mask,
+            )
+            tl.store(
+                z_packed_ptr + vv_dst_offsets,
+                tl.load(z_ptr + vv_src_offsets, mask=vv_mask, other=0),
+                mask=vv_mask,
+            )
+
+        # g/beta: [1, num_actual_tokens, num_v_heads] ->
+        # [num_super_chunks, max_chunk_tokens, num_v_heads].
+        v_head_offsets = tl.arange(0, BLOCK_V_HEADS)
+        v_head_mask = v_head_offsets < NUM_V_HEADS
+        gb_src_offsets = (
+            src_token_indices[:, None] * gb_token_stride + v_head_offsets[None, :]
+        )
+        gb_dst_offsets = (
+            packed_row_indices[:, None] * gb_token_stride + v_head_offsets[None, :]
+        )
+        gb_mask = row_mask[:, None] & v_head_mask[None, :]
+        tl.store(
+            g_packed_ptr + gb_dst_offsets,
+            tl.load(g_ptr + gb_src_offsets, mask=gb_mask, other=0),
+            mask=gb_mask,
+        )
+        tl.store(
+            beta_packed_ptr + gb_dst_offsets,
+            tl.load(beta_ptr + gb_src_offsets, mask=gb_mask, other=0),
+            mask=gb_mask,
+        )
+
+
+def make_chunk_data(
+    seq_starts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    query_non_spec: torch.Tensor,
+    key_non_spec: torch.Tensor,
+    value_non_spec: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    z_actual: torch.Tensor,
+    super_chunk_size: int,
+):
+    """
+    Build super-chunk descriptors and packed chunk payloads for pure-prefill
+    recurrent execution.
+
+    Name:
+        make_chunk_data
+
+    Input:
+        seq_starts (torch.Tensor):
+            shape [num_seqs], dtype torch.int32.
+            Flat-token start offset of each sequence, equivalent to
+            ``non_spec_query_start_loc[:-1]``.
+        seq_lens (torch.Tensor):
+            shape [num_seqs], dtype torch.int32.
+            Actual length of each sequence, equivalent to
+            ``non_spec_query_start_loc[1:] - non_spec_query_start_loc[:-1]``.
+        query_non_spec (torch.Tensor):
+            shape [1, num_actual_tokens, num_k_heads, head_k_dim].
+            Full-token query tensor after convolution and
+            ``rearrange_mixed_qkv``.
+        key_non_spec (torch.Tensor):
+            shape [1, num_actual_tokens, num_k_heads, head_k_dim].
+            Full-token key tensor after convolution and
+            ``rearrange_mixed_qkv``.
+        value_non_spec (torch.Tensor):
+            shape [1, num_actual_tokens, num_v_heads, head_v_dim].
+            Full-token value tensor after convolution and
+            ``rearrange_mixed_qkv``.
+        g (torch.Tensor):
+            shape [1, num_actual_tokens, num_v_heads].
+            Full-token gated-delta gate tensor after
+            ``fused_gdn_gating_patch``.
+        beta (torch.Tensor):
+            shape [1, num_actual_tokens, num_v_heads].
+            Full-token gated-delta beta tensor after
+            ``fused_gdn_gating_patch``.
+        z_actual (torch.Tensor):
+            shape [num_actual_tokens, num_v_heads, head_v_dim].
+            Full-token output-projection modulation tensor restricted to actual
+            prefill tokens.
+        super_chunk_size (int):
+            Sequence-axis super-chunk size. For each ``chunk_idx``, the helper
+            packs tokens in ``[chunk_idx * super_chunk_size,
+            (chunk_idx + 1) * super_chunk_size)`` from all active sequences.
+
+    Output:
+        chunk_descriptors (list[tuple[int, int, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor]]):
+            One descriptor per non-empty super-chunk. Each item is
+            ``(chunk_idx, chunk_base, active_seq_indices, active_chunk_lens,
+            chunk_cu_seqlens, chunk_token_indices)`` where
+            ``active_seq_indices`` has shape [num_active_seqs_i] and dtype
+            torch.long, ``active_chunk_lens`` has shape [num_active_seqs_i] and
+            dtype torch.int32, ``chunk_cu_seqlens`` has shape
+            [num_active_seqs_i + 1] and dtype torch.int32, and
+            ``chunk_token_indices`` has shape [chunk_num_tokens_i] and dtype
+            torch.long.
+        query_chunks (list[torch.Tensor]):
+            Item ``i`` has shape [1, chunk_num_tokens_i, num_k_heads,
+            head_k_dim].
+        key_chunks (list[torch.Tensor]):
+            Item ``i`` has shape [1, chunk_num_tokens_i, num_k_heads,
+            head_k_dim].
+        value_chunks (list[torch.Tensor]):
+            Item ``i`` has shape [1, chunk_num_tokens_i, num_v_heads,
+            head_v_dim].
+        g_chunks (list[torch.Tensor]):
+            Item ``i`` has shape [1, chunk_num_tokens_i, num_v_heads].
+        beta_chunks (list[torch.Tensor]):
+            Item ``i`` has shape [1, chunk_num_tokens_i, num_v_heads].
+        z_chunks (list[torch.Tensor]):
+            Item ``i`` has shape [chunk_num_tokens_i, num_v_heads, head_v_dim].
+
+    Example:
+        chunk_descriptors, query_chunks, key_chunks, value_chunks, g_chunks, \
+        beta_chunks, z_chunks = make_chunk_data(
+            seq_starts,
+            seq_lens,
+            query_non_spec,
+            key_non_spec,
+            value_non_spec,
+            g,
+            beta,
+            z_actual,
+            super_chunk_size,
+        )
+    """
+    if super_chunk_size <= 0:
+        raise ValueError(f"super_chunk_size must be > 0, got {super_chunk_size}")
+
+    device = seq_starts.device
+    tensors = (
+        seq_lens,
+        query_non_spec,
+        key_non_spec,
+        value_non_spec,
+        g,
+        beta,
+        z_actual,
+    )
+    if any(t.device != device for t in tensors):
+        raise ValueError("make_chunk_data expects all inputs on the same device")
+    if not (
+        query_non_spec.shape[0]
+        == key_non_spec.shape[0]
+        == value_non_spec.shape[0]
+        == g.shape[0]
+        == beta.shape[0]
+        == 1
+    ):
+        raise ValueError("make_chunk_data expects q/k/v/g/beta batch dim to be 1")
+
+    seq_starts = seq_starts.to(dtype=torch.int32, device=device).contiguous()
+    seq_lens = seq_lens.to(dtype=torch.int32, device=device).contiguous()
+    query_non_spec = query_non_spec.contiguous()
+    key_non_spec = key_non_spec.contiguous()
+    value_non_spec = value_non_spec.contiguous()
+    g = g.contiguous()
+    beta = beta.contiguous()
+    z_actual = z_actual.contiguous()
+
+    num_seqs = seq_lens.numel()
+    if num_seqs == 0:
+        return [], [], [], [], [], [], []
+
+    max_seq_len = int(seq_lens.max().item())
+    if max_seq_len == 0:
+        return [], [], [], [], [], [], []
+
+    num_super_chunks = triton.cdiv(max_seq_len, super_chunk_size)
+    max_chunk_tokens = num_seqs * super_chunk_size
+    num_k_heads = query_non_spec.shape[2]
+    head_k_dim = query_non_spec.shape[3]
+    num_v_heads = value_non_spec.shape[2]
+    head_v_dim = value_non_spec.shape[3]
+
+    active_seq_indices_padded = torch.full(
+        (num_super_chunks, num_seqs),
+        -1,
+        dtype=torch.int32,
+        device=device,
+    )
+    active_chunk_lens_padded = torch.zeros(
+        (num_super_chunks, num_seqs),
+        dtype=torch.int32,
+        device=device,
+    )
+    chunk_cu_seqlens_padded = torch.zeros(
+        (num_super_chunks, num_seqs + 1),
+        dtype=torch.int32,
+        device=device,
+    )
+    chunk_token_counts = torch.empty(
+        (num_super_chunks,),
+        dtype=torch.int32,
+        device=device,
+    )
+    chunk_num_active = torch.empty(
+        (num_super_chunks,),
+        dtype=torch.int32,
+        device=device,
+    )
+    chunk_token_indices_packed = torch.empty(
+        (num_super_chunks, max_chunk_tokens),
+        dtype=torch.int32,
+        device=device,
+    )
+    query_packed = torch.empty(
+        (num_super_chunks, max_chunk_tokens, num_k_heads, head_k_dim),
+        dtype=query_non_spec.dtype,
+        device=device,
+    )
+    key_packed = torch.empty_like(query_packed)
+    value_packed = torch.empty(
+        (num_super_chunks, max_chunk_tokens, num_v_heads, head_v_dim),
+        dtype=value_non_spec.dtype,
+        device=device,
+    )
+    g_packed = torch.empty(
+        (num_super_chunks, max_chunk_tokens, num_v_heads),
+        dtype=g.dtype,
+        device=device,
+    )
+    beta_packed = torch.empty_like(g_packed)
+    z_packed = torch.empty(
+        (num_super_chunks, max_chunk_tokens, num_v_heads, head_v_dim),
+        dtype=z_actual.dtype,
+        device=device,
+    )
+
+    _make_chunk_metadata_kernel[(num_super_chunks,)](
+        seq_starts,
+        seq_lens,
+        active_seq_indices_padded,
+        active_chunk_lens_padded,
+        chunk_cu_seqlens_padded,
+        chunk_token_counts,
+        chunk_num_active,
+        chunk_token_indices_packed,
+        num_seqs,
+        max_chunk_tokens,
+        super_chunk_size,
+        BLOCK_TOKENS=1024,
+    )
+    
+    BLOCK_TOKENS = 128
+
+    _make_chunk_payload_kernel[
+        (num_super_chunks, triton.cdiv(max_chunk_tokens, BLOCK_TOKENS))
+    ](
+        chunk_token_indices_packed,
+        chunk_token_counts,
+        query_non_spec,
+        key_non_spec,
+        value_non_spec,
+        g,
+        beta,
+        z_actual,
+        query_packed,
+        key_packed,
+        value_packed,
+        g_packed,
+        beta_packed,
+        z_packed,
+        max_chunk_tokens,
+        NUM_K_HEADS=num_k_heads,
+        HEAD_K_DIM=head_k_dim,
+        NUM_V_HEADS=num_v_heads,
+        HEAD_V_DIM=head_v_dim,
+        BLOCK_ROWS=BLOCK_TOKENS,
+        BLOCK_K_DIM=triton.next_power_of_2(head_k_dim),
+        BLOCK_V_HEADS=triton.next_power_of_2(num_v_heads),
+        BLOCK_V_DIM=triton.next_power_of_2(head_v_dim),
+    )
+
+    chunk_token_counts_cpu = chunk_token_counts.cpu().tolist()
+    chunk_num_active_cpu = chunk_num_active.cpu().tolist()
+    chunk_descriptors = []
+    query_chunks = []
+    key_chunks = []
+    value_chunks = []
+    g_chunks = []
+    beta_chunks = []
+    z_chunks = []
+
+    for chunk_idx, (token_count, num_active) in enumerate(
+        zip(chunk_token_counts_cpu, chunk_num_active_cpu)
+    ):
+        if token_count == 0:
+            continue
+
+        chunk_descriptors.append(
+            (
+                chunk_idx,
+                chunk_idx * super_chunk_size,
+                active_seq_indices_padded[chunk_idx, :num_active].to(torch.long),
+                active_chunk_lens_padded[chunk_idx, :num_active],
+                chunk_cu_seqlens_padded[chunk_idx, : num_active + 1],
+                chunk_token_indices_packed[chunk_idx, :token_count].to(torch.long),
+            )
+        )
+        query_chunks.append(query_packed[chunk_idx : chunk_idx + 1, :token_count])
+        key_chunks.append(key_packed[chunk_idx : chunk_idx + 1, :token_count])
+        value_chunks.append(value_packed[chunk_idx : chunk_idx + 1, :token_count])
+        g_chunks.append(g_packed[chunk_idx : chunk_idx + 1, :token_count])
+        beta_chunks.append(beta_packed[chunk_idx : chunk_idx + 1, :token_count])
+        z_chunks.append(z_packed[chunk_idx, :token_count])
+
+    return (
+        chunk_descriptors,
+        query_chunks,
+        key_chunks,
+        value_chunks,
+        g_chunks,
+        beta_chunks,
+        z_chunks,
+    )
+
 
 class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
     def forward(
@@ -250,8 +724,8 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
         oproj_out: torch.Tensor,
-        # super_chunk_size: int = 16384,
-        super_chunk_size: int = 32768,
+        super_chunk_size: int = 16384,
+        # super_chunk_size: int = 32768,
     ):
         if super_chunk_size <= 0:
             raise ValueError(f"super_chunk_size must be > 0, got {super_chunk_size}")
@@ -344,71 +818,54 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
             device=oproj_out.device,
         )
 
-        chunk_descriptors = []
-        for chunk_idx, chunk_base in enumerate(range(0, max_seq_len, super_chunk_size)):
-            chunk_lens = torch.clamp(seq_lens - chunk_base, min=0, max=super_chunk_size)
-            active_mask = chunk_lens > 0
-            if not torch.any(active_mask):
-                continue
-
-            active_chunk_lens = chunk_lens[active_mask]
-            active_seq_indices = active_mask.nonzero(as_tuple=False).flatten()
-
-            # Local sequence view for one super-chunk:
-            # chunk_cu_seqlens [num_active_seqs + 1], active_seq_indices [num_active_seqs],
-            # chunk_token_indices [chunk_num_tokens] in flattened token order.
-            chunk_cu_seqlens = torch.zeros(
-                active_chunk_lens.numel() + 1,
-                dtype=non_spec_query_start_loc.dtype,
-                device=non_spec_query_start_loc.device,
-            )
-            torch.cumsum(active_chunk_lens, dim=0, out=chunk_cu_seqlens[1:])
-
-            active_seq_starts = seq_starts[active_mask] + chunk_base
-            chunk_token_indices_list = []
-            for seq_start, chunk_len in zip(
-                active_seq_starts.unbind(0), active_chunk_lens.unbind(0)
-            ):
-                chunk_len_int = int(chunk_len.item())
-                chunk_token_indices_list.append(
-                    seq_start
-                    + torch.arange(
-                        chunk_len_int,
-                        device=seq_start.device,
-                        dtype=seq_start.dtype,
-                    )
-                )
-            chunk_token_indices = torch.cat(chunk_token_indices_list, dim=0).to(torch.long)
-            chunk_descriptors.append(
-                (
-                    chunk_idx,
-                    chunk_base,
-                    active_seq_indices,
-                    active_chunk_lens,
-                    chunk_cu_seqlens,
-                    chunk_token_indices,
-                )
-            )
+        (
+            chunk_descriptors,
+            query_chunks,
+            key_chunks,
+            value_chunks,
+            g_chunks,
+            beta_chunks,
+            z_chunks,
+        ) = make_chunk_data(
+            seq_starts=seq_starts,
+            seq_lens=seq_lens,
+            query_non_spec=query_non_spec,
+            key_non_spec=key_non_spec,
+            value_non_spec=value_non_spec,
+            g=g,
+            beta=beta,
+            z_actual=z_actual,
+            super_chunk_size=super_chunk_size,
+        )
 
         for (
-            chunk_idx,
-            chunk_base,
-            active_seq_indices,
-            active_chunk_lens,
-            chunk_cu_seqlens,
-            chunk_token_indices,
-        ) in chunk_descriptors:
-            # Gather one recurrent super-chunk from the full-token tensors:
-            # q/k [1, chunk_num_tokens, num_k_heads, head_k_dim],
-            # v [1, chunk_num_tokens, num_v_heads, head_v_dim],
-            # g/beta [1, chunk_num_tokens, num_v_heads],
-            # z_chunk [chunk_num_tokens, num_v_heads, head_v_dim].
-            query_chunk = query_non_spec.index_select(1, chunk_token_indices)
-            key_chunk = key_non_spec.index_select(1, chunk_token_indices)
-            value_chunk = value_non_spec.index_select(1, chunk_token_indices)
-            g_chunk = g.index_select(1, chunk_token_indices)
-            beta_chunk = beta.index_select(1, chunk_token_indices)
-            z_chunk = z_actual.index_select(0, chunk_token_indices)
+            (
+                chunk_idx,
+                _chunk_base,
+                active_seq_indices,
+                active_chunk_lens,
+                chunk_cu_seqlens,
+                _chunk_token_indices,
+            ),
+            query_chunk,
+            key_chunk,
+            value_chunk,
+            g_chunk,
+            beta_chunk,
+            z_chunk,
+        ) in zip(
+            chunk_descriptors,
+            query_chunks,
+            key_chunks,
+            value_chunks,
+            g_chunks,
+            beta_chunks,
+            z_chunks,
+        ):
+            # make_chunk_data materializes the local recurrent view once:
+            # chunk_cu_seqlens [num_active_seqs + 1] matches
+            # active_seq_indices [num_active_seqs], while q/k/v/g/beta/z are
+            # already packed to [chunk_num_tokens, ...] in sequence-major order.
 
             # Cache layout change:
             # ssm_state[...] [num_active_seqs, num_v_heads, head_v_dim, head_k_dim]
