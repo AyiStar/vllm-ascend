@@ -423,7 +423,7 @@ def make_chunk_data(
         BLOCK_TOKENS=1024,
     )
     
-    BLOCK_TOKENS = 128
+    BLOCK_TOKENS = 32
 
     _make_chunk_payload_kernel[
         (num_super_chunks, triton.cdiv(max_chunk_tokens, BLOCK_TOKENS))
@@ -725,7 +725,8 @@ class AscendQwen3Next_GatedDeltaNet(Qwen3NextGatedDeltaNet):
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
         oproj_out: torch.Tensor,
-        super_chunk_size: int = 16384,
+        super_chunk_size: int = 4096,
+        # super_chunk_size: int = 16384,
         # super_chunk_size: int = 32768,
     ):
         if super_chunk_size <= 0:
