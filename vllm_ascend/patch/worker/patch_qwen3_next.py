@@ -382,31 +382,6 @@ def make_chunk_data(
         dtype=torch.int32,
         device=device,
     )
-    # Internal staging keeps q/k/v/z flattened on the feature axis so the
-    # payload kernel can issue wider contiguous copies; outputs are viewed back
-    # to [..., heads, head_dim] before returning.
-    query_packed_flat = torch.empty(
-        (num_super_chunks, max_chunk_tokens, qk_width),
-        dtype=query_non_spec.dtype,
-        device=device,
-    )
-    key_packed_flat = torch.empty_like(query_packed_flat)
-    value_packed_flat = torch.empty(
-        (num_super_chunks, max_chunk_tokens, vv_width),
-        dtype=value_non_spec.dtype,
-        device=device,
-    )
-    g_packed = torch.empty(
-        (num_super_chunks, max_chunk_tokens, num_v_heads),
-        dtype=g.dtype,
-        device=device,
-    )
-    beta_packed = torch.empty_like(g_packed)
-    z_packed_flat = torch.empty(
-        (num_super_chunks, max_chunk_tokens, vv_width),
-        dtype=z_actual.dtype,
-        device=device,
-    )
 
     _make_chunk_metadata_kernel[(num_super_chunks,)](
         seq_starts,
@@ -423,34 +398,68 @@ def make_chunk_data(
         BLOCK_TOKENS=1024,
     )
     
-    BLOCK_TOKENS = 32
-
-    _make_chunk_payload_kernel[
-        (num_super_chunks, triton.cdiv(max_chunk_tokens, BLOCK_TOKENS))
-    ](
-        chunk_token_indices_packed,
-        chunk_token_counts,
-        query_non_spec,
-        key_non_spec,
-        value_non_spec,
-        g,
-        beta,
-        z_actual,
-        query_packed_flat,
-        key_packed_flat,
-        value_packed_flat,
-        g_packed,
-        beta_packed,
-        z_packed_flat,
-        max_chunk_tokens,
-        qk_width,
-        vv_width,
-        num_v_heads,
-        BLOCK_ROWS=BLOCK_TOKENS,
-        BLOCK_QK_WIDTH=min(triton.next_power_of_2(qk_width), 256),
-        BLOCK_VV_WIDTH=min(triton.next_power_of_2(vv_width), 256),
-        BLOCK_G_WIDTH=min(triton.next_power_of_2(num_v_heads), 128),
-    )
+    if num_seqs == 1 and max_seq_len % super_chunk_size == 0:
+        query_packed_flat = query_non_spec.reshape(num_super_chunks, max_chunk_tokens, qk_width)
+        key_packed_flat = key_non_spec.reshape_as(query_packed_flat)
+        value_packed_flat = value_non_spec.reshape(num_super_chunks, max_chunk_tokens, vv_width)
+        g_packed = g.reshape(num_super_chunks, max_chunk_tokens, num_v_heads)
+        beta_packed = beta.reshape_as(g_packed)
+        z_packed_flat = z_actual.reshape(num_super_chunks, max_chunk_tokens, vv_width)
+    else:
+        # Internal staging keeps q/k/v/z flattened on the feature axis so the
+        # payload kernel can issue wider contiguous copies; outputs are viewed back
+        # to [..., heads, head_dim] before returning.
+        query_packed_flat = torch.empty(
+            (num_super_chunks, max_chunk_tokens, qk_width),
+            dtype=query_non_spec.dtype,
+            device=device,
+        )
+        key_packed_flat = torch.empty_like(query_packed_flat)
+        value_packed_flat = torch.empty(
+            (num_super_chunks, max_chunk_tokens, vv_width),
+            dtype=value_non_spec.dtype,
+            device=device,
+        )
+        g_packed = torch.empty(
+            (num_super_chunks, max_chunk_tokens, num_v_heads),
+            dtype=g.dtype,
+            device=device,
+        )
+        beta_packed = torch.empty_like(g_packed)
+        z_packed_flat = torch.empty(
+            (num_super_chunks, max_chunk_tokens, vv_width),
+            dtype=z_actual.dtype,
+            device=device,
+        )
+        
+        
+        BLOCK_TOKENS = 32
+        _make_chunk_payload_kernel[
+            (num_super_chunks, triton.cdiv(max_chunk_tokens, BLOCK_TOKENS))
+        ](
+            chunk_token_indices_packed,
+            chunk_token_counts,
+            query_non_spec,
+            key_non_spec,
+            value_non_spec,
+            g,
+            beta,
+            z_actual,
+            query_packed_flat,
+            key_packed_flat,
+            value_packed_flat,
+            g_packed,
+            beta_packed,
+            z_packed_flat,
+            max_chunk_tokens,
+            qk_width,
+            vv_width,
+            num_v_heads,
+            BLOCK_ROWS=BLOCK_TOKENS,
+            BLOCK_QK_WIDTH=min(triton.next_power_of_2(qk_width), 256),
+            BLOCK_VV_WIDTH=min(triton.next_power_of_2(vv_width), 256),
+            BLOCK_G_WIDTH=min(triton.next_power_of_2(num_v_heads), 128),
+        )
 
     chunk_token_counts_cpu = chunk_token_counts.cpu().tolist()
     chunk_num_active_cpu = chunk_num_active.cpu().tolist()
